@@ -38,6 +38,7 @@ import app.stmobile.ui.NavigationController
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -268,29 +269,28 @@ class MainActivity : AppCompatActivity() {
         installProgress = null
 
         installJob = lifecycleScope.launch(Dispatchers.IO) {
-            val wasActive = NodeController.status.value.state !in setOf(NodeState.STOPPED, NodeState.ERROR)
-            if (wasActive) {
-                ForegroundService.stop(this@MainActivity)
-                withTimeoutOrNull(5000) {
-                    NodeController.status.first { it.state == NodeState.STOPPED }
-                }
-            }
-            val payloadManager = PayloadManager(this@MainActivity)
-            val effectiveSource = source ?: payloadManager.defaultPayloadSource()
             try {
+                val wasActive = NodeController.status.value.state !in setOf(NodeState.STOPPED, NodeState.ERROR) || NodeController.isRunning()
+                if (wasActive) {
+                    ForegroundService.stop(this@MainActivity)
+                    val stopped = withTimeoutOrNull(5000) {
+                        NodeController.status.first { it.state == NodeState.STOPPED && !NodeController.isRunning() }
+                    }
+                    check(stopped != null) { "Server failed to stop cleanly" }
+                }
+                val payloadManager = PayloadManager(this@MainActivity)
+                val effectiveSource = source ?: payloadManager.defaultPayloadSource()
                 payloadManager.extract(
                     source = effectiveSource,
                     isCancelled = { !coroutineContext.isActive },
                     onProgress = { p ->
                         lifecycleScope.launch(Dispatchers.Main) {
-                            installProgress = p
+                            if (isInstalling && installJob?.isActive == true) installProgress = p
                         }
                     },
                 )
                 withContext(Dispatchers.Main) {
                     installedInfo = payloadManager.getInstalledInfo()
-                    isInstalling = false
-                    installProgress = null
                     when {
                         isUpdate -> {
                             updateCheckResult = UpdateCheckResult.UpToDate(
@@ -308,19 +308,21 @@ class MainActivity : AppCompatActivity() {
                         ForegroundService.start(this@MainActivity)
                     }
                 }
-            } catch (_: CancellationException) {
-                withContext(Dispatchers.Main) {
-                    isInstalling = false
-                    installProgress = null
-                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (t: Throwable) {
                 withContext(Dispatchers.Main) {
-                    isInstalling = false
                     installErrorMessage = t.message ?: "Extraction failed"
                     when {
                         isUpdate -> Utils.toast(this@MainActivity, t.message ?: "Update failed")
                         source != null -> Utils.toast(this@MainActivity, getString(R.string.toast_import_archive_failed, t.message ?: ""))
                     }
+                }
+            } finally {
+                withContext(NonCancellable + Dispatchers.Main) {
+                    isInstalling = false
+                    installProgress = null
+                    installJob = null
                 }
             }
         }
@@ -363,10 +365,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun cancelInstall() {
+        // Keep installation busy until the worker has finished its cleanup.
         installJob?.cancel()
-        installJob = null
-        isInstalling = false
-        installProgress = null
     }
 
     private fun executeRestore(strategy: BackupManager.Strategy) {
