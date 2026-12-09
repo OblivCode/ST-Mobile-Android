@@ -38,6 +38,8 @@ class ForegroundService : Service() {
 
     @Volatile
     private var isRestarting = false
+    private var serviceCommand = 0L
+    private var latestStartId = 0
 
     @Volatile
     private var isVectorizing = false
@@ -116,12 +118,13 @@ class ForegroundService : Service() {
                 if (status.isActive) {
                     hasActiveSession = true
                     updateNotification()
-                } else if (hasActiveSession && !isRestarting && (status.state == NodeState.STOPPED || status.state == NodeState.ERROR)) {
+                } else if (hasActiveSession && (!isRestarting || status.state == NodeState.ERROR) && (status.state == NodeState.STOPPED || status.state == NodeState.ERROR)) {
+                    isRestarting = false
                     hasActiveSession = false
                     cleanupSession()
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     ServiceNotificationHelper.cancelNotification(this@ForegroundService)
-                    stopSelf()
+                    stopSelfResult(latestStartId)
                 }
             }
         }
@@ -130,6 +133,8 @@ class ForegroundService : Service() {
     override fun onDestroy() {
         super.onDestroy()
         AppLog.i("ForegroundService", "Service onDestroy")
+        ++serviceCommand
+        isRestarting = false
         serviceScope.cancel()
         cleanupSession()
         timeoutManager.shutdown()
@@ -144,8 +149,11 @@ class ForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         AppLog.i("ForegroundService", "onStartCommand: action=${intent?.action}, startId=$startId")
+        latestStartId = startId
         when (intent?.action) {
             ACTION_START -> {
+                ++serviceCommand
+                isRestarting = false
                 hasActiveSession = true
                 val notification = ServiceNotificationHelper.buildNotification(
                     this,
@@ -171,6 +179,8 @@ class ForegroundService : Service() {
                 )
             }
             ACTION_STOP -> {
+                ++serviceCommand
+                isRestarting = false
                 cleanupSession()
                 NodeController.executeStop(applicationContext)
             }
@@ -178,6 +188,7 @@ class ForegroundService : Service() {
                 handleBackgroundTimeout()
             }
             ACTION_RESTART -> {
+                val command = ++serviceCommand
                 hasActiveSession = true
                 isRestarting = true
                 val notification = ServiceNotificationHelper.buildNotification(
@@ -188,7 +199,8 @@ class ForegroundService : Service() {
                 ServiceNotificationHelper.startForeground(this, notification)
                 cleanupSession()
                 NodeController.executeStop(applicationContext) {
-                    isRestarting = false
+                    serviceScope.launch {
+                    if (command != serviceCommand || instance !== this@ForegroundService) return@launch
                     val port = if (intent.hasExtra(EXTRA_PORT)) {
                         val p = intent.getIntExtra(EXTRA_PORT, -1)
                         if (p in 1..65535) p else null
@@ -204,6 +216,8 @@ class ForegroundService : Service() {
                         onIpcDisconnected = { onSourceDisconnected("ipc") },
                         onProcessTerminated = { onProcessTerminated() },
                     )
+                    isRestarting = false
+                    }
                 }
             }
         }
@@ -455,7 +469,7 @@ class ForegroundService : Service() {
         }
 
         fun stop(context: Context) {
-            if (NodeController.status.value.state == NodeState.STOPPED) return
+            if (NodeController.status.value.state == NodeState.STOPPED && !NodeController.isRunning()) return
             val intent = Intent(context, ForegroundService::class.java).setAction(ACTION_STOP)
             context.startService(intent)
         }
