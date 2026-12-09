@@ -1,7 +1,6 @@
 package app.stmobile.node
 
 import android.content.Context
-import android.content.Intent
 import app.stmobile.AppPaths
 import app.stmobile.models.AppConfig
 import app.stmobile.models.NodeConfig
@@ -17,7 +16,7 @@ import java.io.File
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.flow.update
 
 /**
  * Unified singleton controller and state repository for the SillyTavern Node.js process.
@@ -42,8 +41,9 @@ object NodeController {
     @Volatile
     private var stopRequested = false
 
-    @Volatile
-    private var activeStoppingExpected: AtomicBoolean? = null
+    private val commandLock = Any()
+    private var commandVersion = 0L
+    private var terminationCallback: (() -> Unit)? = null
 
     @Volatile
     private var ipcServer: GenerationIpcServer? = null
@@ -192,21 +192,20 @@ object NodeController {
         onVectorEnded: () -> Unit = {},
         onIpcDisconnected: () -> Unit,
         onProcessTerminated: () -> Unit,
-    ) {
+    ) = synchronized(commandLock) {
         AppLog.i("NodeController", "executeStart requested (explicitPort=$explicitPort, isRunning=${isRunning()})")
-        if (isRunning() && !stopRequested && _status.value.state != NodeState.STOPPING) {
-            sendStatus(NodeState.RUNNING, "Running", pid())
-            return
-        }
+        if (_status.value.state == NodeState.STARTING || _status.value.state == NodeState.RUNNING) return@synchronized
+        val version = ++commandVersion
         stopRequested = false
-        activeStoppingExpected = null
         sendStatus(NodeState.STARTING, "Starting SillyTavern…")
 
         worker.execute {
-            stopRequested = false
-            activeStoppingExpected = null
+            val accepted = synchronized(commandLock) { version == commandVersion && !stopRequested }
+            if (!accepted) return@execute
+            if (isRunning() && !stopServerInternal()) return@execute
             runServer(
                 context = context,
+                version = version,
                 explicitPort = explicitPort,
                 onIpcStarted = onIpcStarted,
                 onIpcEnded = onIpcEnded,
@@ -221,38 +220,47 @@ object NodeController {
     /**
      * Executes server stop on background worker.
      */
-    fun executeStop(context: Context, onStopped: (() -> Unit)? = null) {
-        AppLog.i("NodeController", "executeStop requested")
+    fun executeStop(context: Context, onStopped: (() -> Unit)? = null) = synchronized(commandLock) {
         AppConfig(context).wasRunningBeforeKill = false
+        val version = ++commandVersion
         stopRequested = true
-        activeStoppingExpected?.set(true)
         sendStatus(NodeState.STOPPING, "Stopping…")
         worker.execute {
-            stopServerInternal()
-            onStopped?.invoke()
+            val stopped = stopServerInternal()
+            synchronized(commandLock) {
+                if (stopped && version == commandVersion) onStopped?.invoke()
+            }
         }
     }
 
-    fun forceStop() {
-        AppLog.w("NodeController", "forceStop requested")
+    fun forceStop() = synchronized(commandLock) {
+        ++commandVersion
         stopRequested = true
-        activeStoppingExpected?.set(true)
-        stopServerInternal(forceImmediate = true)
-        if (_status.value.state != NodeState.ERROR) {
-            _status.value = NodeStatus(NodeState.STOPPED, "Stopped", currentPort ?: DEFAULT_PORT)
-        }
+        sendStatus(NodeState.STOPPING, "Stopping…")
+        worker.execute { stopServerInternal(forceImmediate = true) }
     }
 
     fun updateGeneratingState(isGenerating: Boolean) {
-        val current = _status.value
-        if (current.state == NodeState.RUNNING) {
-            val msg = if (isGenerating) "Generating response…" else "Running"
-            _status.value = current.copy(message = msg, isGenerating = isGenerating)
+        _status.update { current ->
+            if (current.state != NodeState.RUNNING) current
+            else current.copy(
+                message = if (isGenerating) "Generating response…" else "Running",
+                isGenerating = isGenerating,
+            )
         }
     }
 
+    private fun cancelled(version: Long): Boolean =
+        synchronized(commandLock) { version != commandVersion || stopRequested }
+
+    private fun publishStartup(version: Long, state: NodeState, message: String, pid: Long? = null) =
+        synchronized(commandLock) {
+            if (!cancelled(version)) sendStatus(state, message, pid)
+        }
+
     private fun runServer(
         context: Context,
+        version: Long,
         explicitPort: Int?,
         onIpcStarted: () -> Unit,
         onIpcEnded: () -> Unit,
@@ -261,12 +269,13 @@ object NodeController {
         onIpcDisconnected: () -> Unit,
         onProcessTerminated: () -> Unit,
     ) {
-        if (isRunning()) return
+        if (cancelled(version)) return
+        terminationCallback = onProcessTerminated
         val paths = AppPaths(context)
 
         try {
             val layout = PayloadManager(context).getExistingLayout()
-            if (stopRequested) return
+            if (cancelled(version)) return
 
             val appConfig = AppConfig(context)
             val nodeConfig = NodeConfig.load(context)
@@ -284,16 +293,16 @@ object NodeController {
             // Start Generation IPC server before spawning Node
             val ipc = GenerationIpcServer(
                 authToken = genToken,
-                onGenerationStarted = onIpcStarted,
-                onGenerationEnded = onIpcEnded,
-                onVectorStarted = onVectorStarted,
-                onVectorEnded = onVectorEnded,
-                onClientDisconnected = onIpcDisconnected,
+                onGenerationStarted = { if (!cancelled(version)) onIpcStarted() },
+                onGenerationEnded = { if (!cancelled(version)) onIpcEnded() },
+                onVectorStarted = { if (!cancelled(version)) onVectorStarted() },
+                onVectorEnded = { if (!cancelled(version)) onVectorEnded() },
+                onClientDisconnected = { if (!cancelled(version)) onIpcDisconnected() },
             )
             ipc.start()
             this.ipcServer = ipc
 
-            sendStatus(NodeState.STARTING, "Launching server on port $targetPort…")
+            publishStartup(version, NodeState.STARTING, "Launching server on port $targetPort…")
             val effectiveMaxOldSpace = nodeConfig.resolveEffectiveMaxOldSpace(context)
             val spec = buildLaunchSpec(layout, stConfig, nodeConfig, appConfig, paths.filesDir, ipc.port, genToken, effectiveMaxOldSpace)
             rotateIfNeeded(spec.stdoutFile)
@@ -316,6 +325,7 @@ object NodeController {
             pb.redirectOutput(spec.stdoutFile)
             pb.redirectError(spec.stderrFile)
 
+            if (cancelled(version)) return
             val startedProcess = pb.start()
             this.process = startedProcess
             AppLog.i("NodeController", "Node process spawned (PID=${pid()})")
@@ -326,7 +336,7 @@ object NodeController {
             } else {
                 "Waiting for server to accept connections…"
             }
-            sendStatus(NodeState.STARTING, probeMsg)
+            publishStartup(version, NodeState.STARTING, probeMsg)
 
             val readiness = ServerReadinessPoller.poll(
                 port = spec.effectivePort,
@@ -334,14 +344,13 @@ object NodeController {
                 intervalMs = 250,
                 probeTimeoutMs = 500,
                 isProcessAlive = { isRunning() },
-                isStopRequested = { stopRequested },
+                isStopRequested = { cancelled(version) },
             )
             AppLog.i("NodeController", "Readiness polling finished with status: $readiness")
 
-            if (readiness == ReadinessStatus.CANCELLED || stopRequested) {
+            if (readiness == ReadinessStatus.CANCELLED || cancelled(version)) {
                 AppLog.i("NodeController", "Startup cancelled or stop requested")
                 stopServerInternal()
-                sendStatus(NodeState.STOPPED, "Stopped")
                 return
             }
 
@@ -352,88 +361,80 @@ object NodeController {
                     "Server failed to respond within 30 seconds"
                 }
                 AppLog.e("NodeController", "Server failed readiness check: $errorMsg")
-                stopServerInternal()
-                sendStatus(NodeState.ERROR, errorMsg)
-                onProcessTerminated()
+                stopServerInternal(finalState = NodeState.ERROR, message = errorMsg)
                 return
             }
 
-            AppConfig(context).wasRunningBeforeKill = true
+            if (cancelled(version)) { stopServerInternal(); return }
             val runningMsg = if (isFallback) "Running (port ${spec.effectivePort})" else "Running"
-            sendStatus(NodeState.RUNNING, runningMsg, pid())
+            synchronized(commandLock) {
+                if (!cancelled(version)) {
+                    AppConfig(context).wasRunningBeforeKill = true
+                    sendStatus(NodeState.RUNNING, runningMsg, pid())
+                }
+            }
             AppLog.i("NodeController", "Server is ready and accepting requests on port ${spec.effectivePort}")
 
-            val stoppingToken = AtomicBoolean(false)
-            this.activeStoppingExpected = stoppingToken
-            val currentIpc = ipc
-
             val supervisor = Thread({
-                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
-                val exit = try {
-                    startedProcess.waitFor()
-                } catch (_: Exception) {
-                    null
-                }
-                currentIpc.stop()
-                if (this.process === startedProcess) {
-                    this.ipcServer = null
-                    this.process = null
-                }
-                onProcessTerminated()
-
-                val wasStopping = stoppingToken.get() || stopRequested || _status.value.state == NodeState.STOPPING
-                AppLog.i("NodeController", "Node process terminated: exitCode=$exit, wasStopping=$wasStopping")
-                if (wasStopping) {
-                    if (_status.value.state != NodeState.STARTING) {
-                        sendStatus(NodeState.STOPPED, "Stopped")
+                val exit = try { startedProcess.waitFor() } catch (_: Exception) { null }
+                worker.execute {
+                    if (process === startedProcess && !startedProcess.isAlive) {
+                        stopServerInternal(
+                            finalState = if (exit == 0 || cancelled(version)) NodeState.STOPPED else NodeState.ERROR,
+                            message = if (exit == 0 || cancelled(version)) "Server exited" else "Server exited with code ${exit ?: "?"}",
+                        )
                     }
-                } else if (exit == 0) {
-                    sendStatus(NodeState.STOPPED, "Server exited")
-                } else {
-                    sendStatus(NodeState.ERROR, "Server exited with code ${exit ?: "?"}")
                 }
             }, "node-supervisor").apply {
                 isDaemon = true
             }
             supervisor.start()
 
-        } catch (e: PortInUseException) {
-            AppLog.e("NodeController", "Port in use error during startup: ${e.message}", e)
-            ipcServer?.stop()
-            ipcServer = null
-            sendStatus(NodeState.ERROR, e.message ?: "Port in use")
-            onProcessTerminated()
         } catch (t: Throwable) {
-            AppLog.e("NodeController", "Unexpected error starting server: ${t.message}", t)
-            ipcServer?.stop()
-            ipcServer = null
-            sendStatus(NodeState.ERROR, t.message ?: "Start failed")
-            onProcessTerminated()
+            AppLog.e("NodeController", "Error starting server: ${t.message}", t)
+            stopServerInternal(finalState = NodeState.ERROR, message = t.message ?: "Start failed")
         }
     }
 
-    private fun stopServerInternal(forceImmediate: Boolean = false) {
-        ipcServer?.stop()
-        ipcServer = null
-
+    // Only the worker owns process and IPC cleanup. Never report STOPPED until
+    // the subprocess has actually exited.
+    private fun stopServerInternal(
+        forceImmediate: Boolean = false,
+        finalState: NodeState = NodeState.STOPPED,
+        message: String = "Stopped",
+    ): Boolean {
         val current = process
-        if (current != null) {
-            try {
-                if (forceImmediate) {
-                    current.destroyForcibly()
-                } else {
+        try {
+            if (current?.isAlive == true) {
+                if (forceImmediate) current.destroyForcibly()
+                else {
                     current.destroy()
                     if (!current.waitFor(3, TimeUnit.SECONDS)) current.destroyForcibly()
                 }
-            } catch (_: Exception) {
-                current.destroyForcibly()
-            } finally {
-                if (process === current) {
-                    process = null
-                }
+                if (current.isAlive) current.waitFor(3, TimeUnit.SECONDS)
+            }
+        } catch (e: Exception) {
+            AppLog.e("NodeController", "Process termination failed", e)
+        }
+        if (current?.isAlive == true) {
+            sendStatus(NodeState.ERROR, "Server failed to terminate")
+            return false
+        }
+        ipcServer?.stop()
+        ipcServer = null
+        process = null
+        val callback = terminationCallback
+        terminationCallback = null
+        runCatching { callback?.invoke() }.onFailure {
+            AppLog.e("NodeController", "Termination callback failed", it)
+        }
+        synchronized(commandLock) {
+            // A newer accepted start already owns the visible starting state.
+            if (_status.value.state != NodeState.STARTING || stopRequested || finalState == NodeState.ERROR) {
+                sendStatus(finalState, message)
             }
         }
-        sendStatus(NodeState.STOPPED, "Stopped")
+        return true
     }
 
     private fun sendStatus(state: NodeState, message: String, pid: Long? = null) {
